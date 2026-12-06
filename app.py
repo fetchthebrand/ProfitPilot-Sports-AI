@@ -1,17 +1,11 @@
 
-import streamlit as st
 import sqlite3
-import requests
+from datetime import datetime, timezone
+
 import pandas as pd
 import plotly.express as px
-from datetime import datetime, timezone
-from urllib.parse import quote
-
-# =====================================================
-# PROFITPILOT SPORTS AI
-# Research dashboard + paper betting tracker
-# NO sportsbook connections or real-money betting
-# =====================================================
+import requests
+import streamlit as st
 
 st.set_page_config(
     page_title="ProfitPilot Sports AI",
@@ -19,30 +13,30 @@ st.set_page_config(
     layout="wide"
 )
 
+API = "https://api.the-odds-api.com/v4"
 DB = "profitpilot_sports.db"
-API_BASE = "https://api.the-odds-api.com/v4"
 
 SPORTS = {
     "NFL": "americanfootball_nfl",
-    "College football": "americanfootball_ncaaf",
+    "College Football": "americanfootball_ncaaf",
     "NBA": "basketball_nba",
-    "College basketball": "basketball_ncaab",
+    "College Basketball": "basketball_ncaab",
     "MLB": "baseball_mlb",
     "NHL": "icehockey_nhl",
-    "Soccer - English Premier League": "soccer_epl",
-    "Soccer - MLS": "soccer_usa_mls",
-    "Soccer - UEFA Champions League": "soccer_uefa_champs_league",
-    "Tennis - ATP": "tennis_atp",
-    "Tennis - WTA": "tennis_wta",
+    "Premier League": "soccer_epl",
+    "MLS": "soccer_usa_mls",
+    "Champions League": "soccer_uefa_champs_league",
+    "ATP Tennis": "tennis_atp",
+    "WTA Tennis": "tennis_wta"
 }
 
-FEATURED_MARKETS = {
+MARKETS = {
     "Moneyline": "h2h",
     "Spread": "spreads",
-    "Over / Under": "totals",
+    "Over / Under": "totals"
 }
 
-PROP_MARKETS = [
+PROPS = [
     "player_points",
     "player_rebounds",
     "player_assists",
@@ -59,737 +53,1231 @@ PROP_MARKETS = [
     "batter_total_bases",
     "batter_home_runs",
     "pitcher_strikeouts",
-    "player_shots_on_goal",
+    "player_shots_on_goal"
 ]
 
+# ---------------- DESIGN ----------------
 
-# =====================================================
-# DATABASE
-# =====================================================
+st.markdown("""
+<style>
+.stApp {
+    background: radial-gradient(
+        ellipse at 15% 0%,
+        #16314b 0%,
+        #091625 48%,
+        #060d17 100%
+    );
+    color: #edf4fb;
+}
+
+[data-testid="stSidebar"] {
+    background: #0b1726;
+    border-right: 1px solid #294158;
+}
+
+.block-container {
+    max-width: 1450px;
+    padding-top: 1.3rem;
+}
+
+h1, h2, h3 {
+    color: #f4f8fc !important;
+}
+
+div[data-testid="stMetric"] {
+    background: linear-gradient(
+        145deg,
+        #14283d,
+        #0d1b2c
+    );
+    border: 1px solid #29435a;
+    padding: 15px;
+    border-radius: 15px;
+}
+
+div[data-testid="stMetricLabel"] {
+    color: #a9bdd0;
+}
+
+div[data-testid="stMetricValue"] {
+    color: #f4f8fc;
+}
+
+.stButton > button,
+.stFormSubmitButton > button {
+    background: #1c8067;
+    color: white;
+    border: 1px solid #3b987f;
+    border-radius: 10px;
+    font-weight: 700;
+    min-height: 2.6rem;
+}
+
+.stButton > button:hover,
+.stFormSubmitButton > button:hover {
+    background: #269a7c;
+    color: white;
+}
+
+.pp-hero {
+    background: linear-gradient(
+        115deg,
+        #17344c,
+        #0c1e2f
+    );
+    border: 1px solid #2a4961;
+    padding: 24px;
+    border-radius: 18px;
+    margin-bottom: 18px;
+}
+
+.pp-kicker {
+    color: #62dfb4;
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: .16em;
+}
+
+.pp-sub {
+    color: #b7c8d8;
+}
+
+.pp-card {
+    background: linear-gradient(
+        145deg,
+        #13263a,
+        #0d1b2b
+    );
+    border: 1px solid #294158;
+    border-radius: 15px;
+    padding: 16px;
+    margin: 8px 0;
+}
+
+.pp-muted {
+    color: #9db0c5;
+    font-size: 12px;
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+# ---------------- DATABASE ----------------
 
 def db_setup():
-    with sqlite3.connect(DB) as con:
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS paper_bets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT,
-                sport TEXT,
-                event TEXT,
-                bet_type TEXT,
-                selection TEXT,
-                odds_american INTEGER,
-                stake REAL,
-                potential_profit REAL,
-                status TEXT DEFAULT 'OPEN',
-                result TEXT,
-                actual_profit REAL
-            )
+    with sqlite3.connect(DB) as c:
+        c.execute("""
+        CREATE TABLE IF NOT EXISTS paper_bets(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT,
+            sport TEXT,
+            event TEXT,
+            bet_type TEXT,
+            selection TEXT,
+            odds INTEGER,
+            stake REAL,
+            potential_profit REAL,
+            status TEXT DEFAULT 'OPEN',
+            result TEXT,
+            actual_profit REAL
+        )
         """)
-
-
-def db_connection():
-    return sqlite3.connect(DB)
 
 
 db_setup()
 
 
-# =====================================================
-# ODDS AND BETTING CALCULATIONS
-# =====================================================
+# ---------------- ODDS CALCULATIONS ----------------
 
-def american_to_decimal(odds):
+def dec(odds):
     odds = int(odds)
+
+    if odds == 0:
+        raise ValueError("American odds cannot be zero.")
 
     if odds > 0:
         return 1 + odds / 100
 
-    if odds < 0:
-        return 1 + 100 / abs(odds)
-
-    raise ValueError("Odds cannot be zero.")
+    return 1 + 100 / abs(odds)
 
 
-def implied_probability(odds):
-    decimal = american_to_decimal(odds)
-    return 100 / decimal
+def implied(odds):
+    return 100 / dec(odds)
 
 
-def potential_profit(stake, odds):
-    return stake * (american_to_decimal(odds) - 1)
+def profit(stake, odds):
+    return float(stake) * (dec(odds) - 1)
 
 
-def fair_probability_from_two_sides(odds_a, odds_b):
-    p1 = implied_probability(odds_a)
-    p2 = implied_probability(odds_b)
-    total = p1 + p2
+# ---------------- API CONNECTION ----------------
 
-    if total == 0:
-        return None
+def api_get(path, key, params=None):
+    p = dict(params or {})
+    p["apiKey"] = key
 
-    return p1 / total * 100
-
-
-# =====================================================
-# ODDS API
-# =====================================================
-
-def api_get(path, api_key, params=None):
-    params = params or {}
-    params["apiKey"] = api_key
-
-    response = requests.get(
-        API_BASE + path,
-        params=params,
-        timeout=20
+    r = requests.get(
+        API + path,
+        params=p,
+        timeout=25
     )
 
-    if response.status_code != 200:
-        try:
-            message = response.json().get("message", response.text)
-        except Exception:
-            message = response.text
+    try:
+        data = r.json()
+    except Exception:
+        data = {}
 
+    if r.status_code != 200:
         raise RuntimeError(
-            f"API error {response.status_code}: {message}"
+            f"Odds API {r.status_code}: "
+            f"{data.get('message', r.text)}"
         )
 
-    return response.json(), response.headers
+    return data, r.headers
 
 
-def fetch_odds(api_key, sport_key, market):
+def get_odds(key, sport, market):
     return api_get(
-        f"/sports/{sport_key}/odds",
-        api_key,
+        f"/sports/{sport}/odds",
+        key,
         {
             "regions": "us",
             "markets": market,
             "oddsFormat": "american",
-            "dateFormat": "iso",
+            "dateFormat": "iso"
         }
     )
 
 
-def fetch_scores(api_key, sport_key):
+def get_scores(key, sport):
     return api_get(
-        f"/sports/{sport_key}/scores",
-        api_key,
+        f"/sports/{sport}/scores",
+        key,
         {"daysFrom": 1}
     )
 
 
-def fetch_event_props(api_key, sport_key, event_id, market):
+def get_props(key, sport, event, market):
     return api_get(
-        f"/sports/{sport_key}/events/{event_id}/odds",
-        api_key,
+        f"/sports/{sport}/events/{event}/odds",
+        key,
         {
             "regions": "us",
             "markets": market,
             "oddsFormat": "american",
-            "dateFormat": "iso",
+            "dateFormat": "iso"
         }
     )
 
 
-def flatten_odds(events):
+def flatten(events):
     rows = []
 
-    for event in events:
-        matchup = (
-            f"{event.get('away_team', 'Away')} "
-            f"@ {event.get('home_team', 'Home')}"
-        )
-
-        for bookmaker in event.get("bookmakers", []):
-            for market in bookmaker.get("markets", []):
-                for outcome in market.get("outcomes", []):
+    for e in events:
+        for b in e.get("bookmakers", []):
+            for m in b.get("markets", []):
+                for o in m.get("outcomes", []):
                     rows.append({
-                        "Event": matchup,
-                        "Start": event.get("commence_time", ""),
-                        "Bookmaker": bookmaker.get("title", ""),
-                        "Market": market.get("key", ""),
-                        "Selection": outcome.get("name", ""),
-                        "Line": outcome.get("point", ""),
-                        "Odds": outcome.get("price", ""),
-                        "Last updated": market.get("last_update", ""),
+                        "event_id": e.get("id"),
+                        "event": (
+                            f'{e.get("away_team", "Away")} @ '
+                            f'{e.get("home_team", "Home")}'
+                        ),
+                        "bookmaker": b.get("title"),
+                        "selection": o.get("name"),
+                        "line": o.get("point"),
+                        "odds": o.get("price")
                     })
 
     return pd.DataFrame(rows)
 
 
-# =====================================================
-# PAPER BET TRACKER
-# =====================================================
+def start_text(value):
+    try:
+        return datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        ).strftime("%a, %b %d • %I:%M %p UTC")
+    except Exception:
+        return "Start time unavailable"
 
-def save_bet(
-    sport, event, bet_type, selection,
-    odds, stake
-):
+
+# ---------------- PAPER TRACKER ----------------
+
+def bets_df():
+    with sqlite3.connect(DB) as c:
+        return pd.read_sql_query(
+            "SELECT * FROM paper_bets ORDER BY id DESC",
+            c
+        )
+
+
+def add_bet(sport, event, kind, selection, odds, stake):
     odds = int(odds)
     stake = float(stake)
 
-    if odds == 0:
-        raise ValueError("American odds cannot be zero.")
+    if odds == 0 or stake <= 0:
+        raise ValueError(
+            "Odds must not be zero and stake must be positive."
+        )
 
-    if stake <= 0:
-        raise ValueError("Stake must be greater than zero.")
-
-    profit = potential_profit(stake, odds)
-
-    with db_connection() as con:
-        con.execute("""
-            INSERT INTO paper_bets (
-                created_at, sport, event, bet_type,
-                selection, odds_american, stake,
-                potential_profit, status
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
-        """, (
-            datetime.now(timezone.utc).isoformat(),
+    with sqlite3.connect(DB) as c:
+        c.execute("""
+        INSERT INTO paper_bets(
+            created_at,
             sport,
             event,
             bet_type,
             selection,
             odds,
             stake,
-            profit
+            potential_profit,
+            status
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+        """, (
+            datetime.now(timezone.utc).isoformat(),
+            sport,
+            event,
+            kind,
+            selection,
+            odds,
+            stake,
+            profit(stake, odds)
         ))
 
 
-def get_bets():
-    with db_connection() as con:
-        return pd.read_sql_query(
-            "SELECT * FROM paper_bets ORDER BY id DESC",
-            con
-        )
-
-
-def settle_bet(bet_id, result):
-    with db_connection() as con:
-        row = con.execute("""
-            SELECT stake, odds_american
+def settle(bet_id, result):
+    with sqlite3.connect(DB) as c:
+        row = c.execute(
+            """
+            SELECT stake, odds
             FROM paper_bets
             WHERE id=? AND status='OPEN'
-        """, (bet_id,)).fetchone()
+            """,
+            (int(bet_id),)
+        ).fetchone()
 
-        if not row:
-            return
+        if row:
+            stake, odds = row
 
-        stake, odds = row
+            if result == "WIN":
+                pnl = profit(stake, odds)
+            elif result == "LOSS":
+                pnl = -stake
+            else:
+                pnl = 0
 
-        if result == "WIN":
-            actual = potential_profit(stake, odds)
-        elif result == "LOSS":
-            actual = -stake
-        else:
-            actual = 0.0
-
-        con.execute("""
+            c.execute("""
             UPDATE paper_bets
             SET status='SETTLED',
                 result=?,
                 actual_profit=?
             WHERE id=?
-        """, (result, actual, bet_id))
+            """, (result, pnl, int(bet_id)))
 
 
-# =====================================================
-# HEADER
-# =====================================================
-
-st.title("🏆 ProfitPilot Sports AI")
-st.subheader("Sports Research & Paper Betting Dashboard")
-
-st.warning(
-    "PAPER TRACKING ONLY. This app does not place bets, "
-    "connect to sportsbook accounts, or move money."
-)
-
-st.caption(
-    "Statistics and odds are informational. "
-    "Data availability and update speed depend on the provider."
-)
-
-
-# =====================================================
-# API CONNECTION
-# =====================================================
+# ---------------- SIDEBAR ----------------
 
 with st.sidebar:
-    st.header("Data connection")
+
+    st.markdown("## 🏆 ProfitPilot")
+    st.caption("SPORTS INTELLIGENCE TERMINAL")
+
+    st.divider()
+
+    saved_key = (
+        st.secrets.get("ODDS_API_KEY", "")
+        if hasattr(st, "secrets")
+        else ""
+    )
 
     api_key = st.text_input(
         "The Odds API key",
+        value=saved_key,
         type="password",
-        help="Get a key from theoddsapi.com. "
-             "It is used only for read-only data requests."
+        help="Recommended: Streamlit Settings → Secrets."
     )
 
     st.caption(
-        "Leave blank to use manual odds entry and paper tracking."
+        "Live data is read-only. "
+        "No sportsbook login is used."
     )
 
     st.divider()
 
-    st.header("Research settings")
-
-    selected_sport = st.selectbox(
-        "Choose sport",
-        list(SPORTS.keys())
+    sport_name = st.selectbox(
+        "Sport / league",
+        list(SPORTS)
     )
 
-    selected_market = st.selectbox(
+    market_name = st.selectbox(
         "Odds market",
-        ["Moneyline", "Spread", "Over / Under"]
+        list(MARKETS)
     )
 
-    sport_key = SPORTS[selected_sport]
-    market_key = FEATURED_MARKETS[selected_market]
+    sport = SPORTS[sport_name]
+    market = MARKETS[market_name]
 
-    refresh = st.button(
-        "Refresh live data",
+    load = st.button(
+        "↻  Load latest games",
         use_container_width=True
     )
 
 
-# =====================================================
-# TABS
-# =====================================================
+# ---------------- HEADER ----------------
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "Games & Odds",
-    "Player Props",
-    "Bet Analyzer",
-    "Parlay Calculator",
-    "Paper Bet Tracker"
+st.markdown("""
+<div class="pp-hero">
+<div class="pp-kicker">
+SPORTS RESEARCH • PAPER TRACKING
+</div>
+
+<h1 style="margin:7px 0">
+🏆 ProfitPilot Sports AI
+</h1>
+
+<div class="pp-sub">
+Research matchups. Compare prices.
+Track decisions — without placing real-money bets.
+</div>
+</div>
+""", unsafe_allow_html=True)
+
+
+# ---------------- LOAD LIVE DATA ----------------
+
+cache = f"events::{sport}::{market}"
+
+if load:
+
+    if not api_key:
+        st.warning("Add your API key in the sidebar.")
+
+    else:
+
+        with st.spinner("Loading current odds..."):
+
+            try:
+                data, headers = get_odds(
+                    api_key,
+                    sport,
+                    market
+                )
+
+                st.session_state[cache] = data
+
+                st.session_state[
+                    f"quota::{sport}"
+                ] = headers.get(
+                    "x-requests-remaining",
+                    "—"
+                )
+
+                st.success(
+                    f"Loaded {len(data)} games."
+                )
+
+            except Exception as e:
+                st.error(str(e))
+
+
+events = st.session_state.get(cache, [])
+
+df = (
+    flatten(events)
+    if events
+    else pd.DataFrame()
+)
+
+
+# ---------------- DASHBOARD METRICS ----------------
+
+a, b, c, d = st.columns(4)
+
+a.metric("League", sport_name)
+b.metric("Games loaded", len(events))
+c.metric("Market", market_name)
+
+d.metric(
+    "API requests left",
+    st.session_state.get(
+        f"quota::{sport}",
+        "—"
+    )
+)
+
+
+# ---------------- NAVIGATION ----------------
+
+games_tab, props_tab, analyzer_tab, parlay_tab, tracker_tab = st.tabs([
+    "🏟️ Games & Odds",
+    "🎯 Player Props",
+    "📊 Bet Analyzer",
+    "➕ Parlay Lab",
+    "📒 Paper Tracker"
 ])
 
 
 # =====================================================
-# TAB 1 - GAMES AND ODDS
+# GAMES AND ODDS
 # =====================================================
 
-with tab1:
-    st.header("Games, Matchups & Odds")
+with games_tab:
 
-    if api_key:
-        if st.button("Load games and odds"):
-            try:
-                events, headers = fetch_odds(
-                    api_key,
-                    sport_key,
-                    market_key
-                )
+    st.subheader("Matchups")
 
-                st.session_state["sports_events"] = events
-                st.session_state["sports_odds"] = flatten_odds(events)
-                st.session_state["sports_quota"] = {
-                    "used": headers.get("x-requests-used", "Unknown"),
-                    "remaining": headers.get("x-requests-remaining", "Unknown"),
-                }
+    st.caption(
+        "A single card per game. Expand it to compare "
+        "the available sportsbook prices."
+    )
 
-            except Exception as e:
-                st.error(str(e))
+    if not api_key:
 
-        if "sports_odds" in st.session_state:
-            odds_df = st.session_state["sports_odds"]
-
-            if not odds_df.empty:
-                st.dataframe(
-                    odds_df,
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-                quota = st.session_state.get("sports_quota", {})
-                st.caption(
-                    f"API requests used: {quota.get('used')} | "
-                    f"Remaining: {quota.get('remaining')}"
-                )
-            else:
-                st.info("No odds are currently available for this sport and market.")
-
-        if st.button("Load live and recent scores"):
-            try:
-                scores, headers = fetch_scores(api_key, sport_key)
-                st.session_state["sports_scores"] = scores
-            except Exception as e:
-                st.error(str(e))
-
-        if "sports_scores" in st.session_state:
-            score_rows = []
-
-            for game in st.session_state["sports_scores"]:
-                score_rows.append({
-                    "Event": (
-                        f"{game.get('away_team')} @ "
-                        f"{game.get('home_team')}"
-                    ),
-                    "Start": game.get("commence_time"),
-                    "Completed": game.get("completed"),
-                    "Scores": str(game.get("scores", "Not available")),
-                })
-
-            if score_rows:
-                st.subheader("Scores")
-                st.dataframe(
-                    pd.DataFrame(score_rows),
-                    use_container_width=True,
-                    hide_index=True
-                )
-            else:
-                st.info("No score data returned.")
-
-    else:
         st.info(
-            "Connect an API key in the sidebar to load live odds and scores."
+            "Enter your API key in the sidebar "
+            "to load live odds."
         )
 
-    st.caption(
-        "The provider may not have active odds for every sport or event."
-    )
+    elif not events:
 
-
-# =====================================================
-# TAB 2 - PLAYER PROPS
-# =====================================================
-
-with tab2:
-    st.header("Player Prop Research")
-
-    st.write(
-        "Player props are available only for selected events, "
-        "sports, bookmakers, and API plans."
-    )
-
-    if api_key:
-        prop_market = st.selectbox(
-            "Player prop market",
-            PROP_MARKETS
+        st.info(
+            "Tap Load latest games in the sidebar."
         )
 
-        event_id = st.text_input(
-            "Event ID",
-            help="Use an event ID from the provider's event data."
+    else:
+
+        query = st.text_input(
+            "Search teams",
+            placeholder="Type a team name..."
         )
 
-        if st.button("Search player prop odds"):
-            if not event_id.strip():
-                st.warning("Enter an event ID.")
-            else:
-                try:
-                    prop_data, headers = fetch_event_props(
-                        api_key,
-                        sport_key,
-                        event_id.strip(),
-                        prop_market
+        filtered = [
+            e for e in events
+            if not query or query.lower() in (
+                e.get("home_team", "") + " " +
+                e.get("away_team", "")
+            ).lower()
+        ]
+
+        if not filtered:
+            st.warning(
+                "No matchups match that search."
+            )
+
+        for e in filtered:
+
+            matchup = (
+                f'{e.get("away_team", "Away")} @ '
+                f'{e.get("home_team", "Home")}'
+            )
+
+            part = df[
+                df.event_id == e.get("id")
+            ]
+
+            x, y, z = st.columns([4, 2, 2])
+
+            with x:
+
+                st.markdown(
+                    '<div class="pp-card">',
+                    unsafe_allow_html=True
+                )
+
+                st.markdown(
+                    f"**{e.get('away_team', 'Away')}**"
+                )
+
+                st.markdown(
+                    "<span class='pp-muted'>AT</span>",
+                    unsafe_allow_html=True
+                )
+
+                st.markdown(
+                    f"**{e.get('home_team', 'Home')}**"
+                )
+
+                st.caption(
+                    start_text(
+                        e.get("commence_time", "")
+                    )
+                )
+
+                st.markdown(
+                    "</div>",
+                    unsafe_allow_html=True
+                )
+
+            y.metric(
+                "Sportsbooks",
+                part.bookmaker.nunique()
+                if not part.empty else 0
+            )
+
+            z.metric(
+                "Selections",
+                part.selection.nunique()
+                if not part.empty else 0
+            )
+
+            with st.expander(
+                f"Compare prices • {matchup}"
+            ):
+
+                if part.empty:
+
+                    st.info(
+                        "No prices returned for this game."
                     )
 
-                    prop_df = flatten_odds([prop_data])
+                else:
 
-                    if not prop_df.empty:
-                        st.dataframe(
-                            prop_df,
-                            use_container_width=True,
-                            hide_index=True
-                        )
-                    else:
-                        st.info(
-                            "No player prop odds returned. "
-                            "This market may not be offered for this event."
-                        )
+                    view = part[
+                        [
+                            "bookmaker",
+                            "selection",
+                            "line",
+                            "odds"
+                        ]
+                    ].rename(columns={
+                        "bookmaker": "Sportsbook",
+                        "selection": "Selection",
+                        "line": "Line",
+                        "odds": "American odds"
+                    })
 
-                except Exception as e:
-                    st.error(str(e))
-    else:
-        st.info("Connect your API key to search supported player props.")
-
-    st.caption(
-        "A missing prop market does not mean a player has no projection; "
-        "it means the connected odds feed did not return that market."
-    )
-
-
-# =====================================================
-# TAB 3 - BET ANALYZER
-# =====================================================
-
-with tab3:
-    st.header("Bet Analyzer")
-
-    st.write(
-        "Compare your estimated probability with the probability "
-        "implied by the odds. Your estimate must come from your own "
-        "research; the app does not invent a prediction."
-    )
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-        offered_odds = st.number_input(
-            "American odds",
-            value=110,
-            min_value=-10000,
-            max_value=10000,
-            step=5
-        )
-
-        stake = st.number_input(
-            "Paper stake ($)",
-            min_value=0.01,
-            value=5.00,
-            step=1.00
-        )
-
-    with col2:
-        estimated_probability = st.slider(
-            "Your estimated chance of winning (%)",
-            min_value=1,
-            max_value=99,
-            value=50
-        )
-
-        st.metric(
-            "Odds-implied probability",
-            f"{implied_probability(offered_odds):.2f}%"
-        )
-
-    decimal_odds = american_to_decimal(offered_odds)
-    estimated_profit = potential_profit(stake, offered_odds)
-
-    expected_value = (
-        (estimated_probability / 100) * estimated_profit
-        - (1 - estimated_probability / 100) * stake
-    )
+                    st.dataframe(
+                        view,
+                        use_container_width=True,
+                        hide_index=True
+                    )
 
     st.divider()
 
-    a, b, c = st.columns(3)
+    st.markdown("#### Live and recent scores")
 
-    a.metric("Decimal odds", f"{decimal_odds:.3f}")
-    b.metric("Potential profit", f"${estimated_profit:.2f}")
-    c.metric("Estimated expected value", f"${expected_value:+.2f}")
+    if st.button("Load scores"):
 
-    if estimated_probability / 100 > implied_probability(offered_odds) / 100:
-        st.success(
-            "Your estimate is above the break-even probability. "
-            "This is only as reliable as your estimate."
-        )
-    else:
-        st.warning(
-            "Your estimate does not exceed the odds-implied probability."
-        )
+        if not api_key:
+            st.warning("Enter your API key first.")
 
-    st.caption(
-        "Expected value is a mathematical estimate, not a prediction "
-        "of the result. It excludes taxes, limits, and other costs."
-    )
+        else:
 
-
-# =====================================================
-# TAB 4 - PARLAY CALCULATOR
-# =====================================================
-
-with tab4:
-    st.header("Parlay Calculator")
-
-    st.write(
-        "Enter the combined American odds shown by your sportsbook, "
-        "or calculate a simple parlay from individual selections."
-    )
-
-    number_of_legs = st.number_input(
-        "Number of legs",
-        min_value=2,
-        max_value=12,
-        value=3,
-        step=1
-    )
-
-    leg_odds = []
-
-    for i in range(int(number_of_legs)):
-        value = st.number_input(
-            f"Leg {i + 1} American odds",
-            value=-110,
-            step=5,
-            key=f"parlay_leg_{i}"
-        )
-        leg_odds.append(int(value))
-
-    parlay_stake = st.number_input(
-        "Parlay paper stake ($)",
-        min_value=0.01,
-        value=5.00,
-        step=1.00,
-        key="parlay_stake"
-    )
-
-    if st.button("Calculate parlay"):
-        combined_decimal = 1.0
-
-        for odds in leg_odds:
-            combined_decimal *= american_to_decimal(odds)
-
-        combined_profit = parlay_stake * (combined_decimal - 1)
-
-        st.metric(
-            "Combined decimal odds",
-            f"{combined_decimal:.3f}"
-        )
-
-        st.metric(
-            "Potential parlay profit",
-            f"${combined_profit:.2f}"
-        )
-
-        st.metric(
-            "Total potential payout",
-            f"${parlay_stake + combined_profit:.2f}"
-        )
-
-        st.caption(
-            "This assumes independent legs. Correlated legs can make "
-            "this calculation inaccurate; use the sportsbook's actual "
-            "combined price when available."
-        )
-
-
-# =====================================================
-# TAB 5 - PAPER BET TRACKER
-# =====================================================
-
-with tab5:
-    st.header("Paper Bet Tracker")
-
-    st.subheader("Record a simulated bet")
-
-    with st.form("new_paper_bet"):
-        sport = st.selectbox(
-            "Sport",
-            list(SPORTS.keys()),
-            key="paper_sport"
-        )
-
-        event = st.text_input(
-            "Game or event",
-            placeholder="Example: Team A vs Team B"
-        )
-
-        bet_type = st.selectbox(
-            "Bet type",
-            [
-                "Moneyline",
-                "Player prop",
-                "Over / Under",
-                "Parlay",
-                "Spread"
-            ]
-        )
-
-        selection = st.text_input(
-            "Your selection",
-            placeholder="Example: Team A ML or Player over 24.5 points"
-        )
-
-        odds = st.number_input(
-            "American odds",
-            value=-110,
-            step=5
-        )
-
-        paper_stake = st.number_input(
-            "Paper stake ($)",
-            min_value=0.01,
-            value=5.00,
-            step=1.00
-        )
-
-        submitted = st.form_submit_button(
-            "Save paper bet"
-        )
-
-        if submitted:
             try:
-                if not event.strip() or not selection.strip():
-                    st.error("Enter the event and selection.")
-                else:
-                    save_bet(
-                        sport,
-                        event,
-                        bet_type,
-                        selection,
-                        odds,
-                        paper_stake
-                    )
-                    st.success("Paper bet saved.")
+                score_data, _ = get_scores(
+                    api_key,
+                    sport
+                )
+
+                st.session_state[
+                    f"scores::{sport}"
+                ] = score_data
+
             except Exception as e:
                 st.error(str(e))
 
-    st.divider()
-    st.subheader("Open and settled bets")
+    scores = st.session_state.get(
+        f"scores::{sport}",
+        []
+    )
 
-    bets = get_bets()
+    if scores:
 
-    if not bets.empty:
+        rows = []
+
+        for e in scores:
+
+            sc = {
+                x.get("name"): x.get("score")
+                for x in e.get("scores", [])
+            }
+
+            rows.append({
+                "Matchup": (
+                    f'{e.get("away_team")} @ '
+                    f'{e.get("home_team")}'
+                ),
+                "Away": sc.get(
+                    e.get("away_team"),
+                    "—"
+                ),
+                "Home": sc.get(
+                    e.get("home_team"),
+                    "—"
+                ),
+                "Final": e.get(
+                    "completed",
+                    False
+                )
+            })
+
         st.dataframe(
-            bets,
+            pd.DataFrame(rows),
             use_container_width=True,
             hide_index=True
         )
 
-        open_bets = bets[bets["status"] == "OPEN"]
+    else:
+        st.caption("Scores not loaded yet.")
 
-        if not open_bets.empty:
-            st.subheader("Settle a paper bet")
 
-            selected_id = st.selectbox(
-                "Choose bet ID",
-                open_bets["id"].tolist()
+# =====================================================
+# PLAYER PROPS
+# =====================================================
+
+with props_tab:
+
+    st.subheader("Player prop research")
+
+    st.write(
+        "Choose a game from the games loaded above, "
+        "then query a supported player market."
+    )
+
+    if not api_key:
+
+        st.info(
+            "Add your API key to search player props."
+        )
+
+    elif not events:
+
+        st.info(
+            "Load games first using the sidebar."
+        )
+
+    else:
+
+        choices = {
+            (
+                f'{e.get("away_team")} @ '
+                f'{e.get("home_team")} — '
+                f'{start_text(e.get("commence_time", ""))}'
+            ): e.get("id")
+            for e in events
+            if e.get("id")
+        }
+
+        if choices:
+
+            chosen = st.selectbox(
+                "Matchup",
+                list(choices)
             )
 
-            result = st.selectbox(
+            prop = st.selectbox(
+                "Prop market",
+                PROPS
+            )
+
+            if st.button("Search player props"):
+
+                try:
+
+                    pdata, _ = get_props(
+                        api_key,
+                        sport,
+                        choices[chosen],
+                        prop
+                    )
+
+                    pdf = (
+                        flatten([pdata])
+                        if isinstance(pdata, dict)
+                        else pd.DataFrame()
+                    )
+
+                    if pdf.empty:
+
+                        st.info(
+                            "No prop odds returned. Availability "
+                            "depends on sport, event, bookmaker "
+                            "and API plan."
+                        )
+
+                    else:
+
+                        st.dataframe(
+                            pdf[
+                                [
+                                    "bookmaker",
+                                    "selection",
+                                    "line",
+                                    "odds"
+                                ]
+                            ].rename(columns={
+                                "bookmaker": "Sportsbook",
+                                "selection": "Player / selection",
+                                "line": "Line",
+                                "odds": "American odds"
+                            }),
+                            use_container_width=True,
+                            hide_index=True
+                        )
+
+                except Exception as e:
+                    st.error(str(e))
+
+        else:
+
+            st.warning(
+                "No event IDs were returned."
+            )
+
+    st.caption(
+        "A missing prop market is not a player projection."
+    )
+
+
+# =====================================================
+# BET ANALYZER
+# =====================================================
+
+with analyzer_tab:
+
+    st.subheader("Bet price analyzer")
+
+    st.write(
+        "Compare the market's implied probability "
+        "with an estimate you enter from your own research."
+    )
+
+    x, y = st.columns(2)
+
+    with x:
+
+        odds = st.number_input(
+            "American odds",
+            min_value=-10000,
+            max_value=10000,
+            value=110,
+            step=5,
+            key="an_odds"
+        )
+
+        stake = st.number_input(
+            "Hypothetical stake ($)",
+            min_value=.01,
+            value=10.,
+            step=1.,
+            key="an_stake"
+        )
+
+    with y:
+
+        estimate = st.slider(
+            "Your estimated chance of winning",
+            1,
+            99,
+            52,
+            format="%d%%"
+        )
+
+        if odds:
+            st.metric(
+                "Odds-implied probability",
+                f"{implied(odds):.1f}%"
+            )
+
+        else:
+            st.error("Odds cannot be zero.")
+
+    if odds:
+
+        p = profit(stake, odds)
+
+        ev = (
+            estimate / 100 * p
+            - (1 - estimate / 100) * stake
+        )
+
+        x, y, z = st.columns(3)
+
+        x.metric(
+            "Decimal odds",
+            f"{dec(odds):.3f}"
+        )
+
+        y.metric(
+            "Potential profit",
+            f"${p:.2f}"
+        )
+
+        z.metric(
+            "Estimated value",
+            f"${ev:+.2f}"
+        )
+
+        st.progress(estimate / 100)
+
+        if estimate > implied(odds):
+
+            st.success(
+                "Your estimate is above the break-even "
+                "probability. The outcome is still uncertain."
+            )
+
+        else:
+
+            st.warning(
+                "Your estimate is at or below "
+                "the odds-implied probability."
+            )
+
+    st.caption(
+        "The app does not generate predictions. "
+        "Expected value depends entirely on your estimate."
+    )
+
+
+# =====================================================
+# PARLAY CALCULATOR
+# =====================================================
+
+with parlay_tab:
+
+    st.subheader("Parlay calculator")
+
+    st.caption(
+        "Math-only tool. It does not create or submit "
+        "a sportsbook bet."
+    )
+
+    count = st.number_input(
+        "Number of legs",
+        2,
+        10,
+        3,
+        1
+    )
+
+    cols = st.columns(2)
+
+    legs = []
+
+    for i in range(int(count)):
+
+        with cols[i % 2]:
+
+            legs.append(
+                st.number_input(
+                    f"Leg {i+1} odds",
+                    min_value=-10000,
+                    max_value=10000,
+                    value=-110,
+                    step=5,
+                    key=f"leg{i}"
+                )
+            )
+
+    stake = st.number_input(
+        "Hypothetical stake ($)",
+        min_value=.01,
+        value=5.,
+        step=1.,
+        key="parlay_stake"
+    )
+
+    if st.button("Calculate parlay", type="primary"):
+
+        if any(v == 0 for v in legs):
+
+            st.error(
+                "Each leg needs non-zero odds."
+            )
+
+        else:
+
+            combined = 1.
+
+            for v in legs:
+                combined *= dec(v)
+
+            payout = stake * combined
+
+            x, y, z = st.columns(3)
+
+            x.metric(
+                "Combined decimal odds",
+                f"{combined:.3f}"
+            )
+
+            y.metric(
+                "Potential payout",
+                f"${payout:.2f}"
+            )
+
+            z.metric(
+                "Potential profit",
+                f"${payout-stake:.2f}"
+            )
+
+            st.caption(
+                "Assumes independent legs. Correlated selections "
+                "can change actual sportsbook pricing."
+            )
+
+
+# =====================================================
+# PAPER TRACKER
+# =====================================================
+
+with tracker_tab:
+
+    st.subheader("Paper betting journal")
+
+    st.caption(
+        "Hypothetical entries only. No funds are deposited, "
+        "transferred, or wagered."
+    )
+
+    with st.expander(
+        "＋ Add a paper bet",
+        expanded=True
+    ):
+
+        with st.form(
+            "new_bet",
+            clear_on_submit=True
+        ):
+
+            c1, c2 = st.columns(2)
+
+            with c1:
+
+                s = st.selectbox(
+                    "Sport",
+                    list(SPORTS),
+                    key="track_sport"
+                )
+
+                event = st.text_input(
+                    "Game / event",
+                    placeholder="Team A @ Team B"
+                )
+
+                kind = st.selectbox(
+                    "Bet type",
+                    [
+                        "Moneyline",
+                        "Player prop",
+                        "Over / Under",
+                        "Parlay",
+                        "Spread"
+                    ]
+                )
+
+            with c2:
+
+                selection = st.text_input(
+                    "Your selection",
+                    placeholder="Team A moneyline"
+                )
+
+                price = st.number_input(
+                    "American odds",
+                    min_value=-10000,
+                    max_value=10000,
+                    value=-110,
+                    step=5,
+                    key="track_price"
+                )
+
+                amount = st.number_input(
+                    "Paper stake ($)",
+                    min_value=.01,
+                    value=5.,
+                    step=1.,
+                    key="track_amount"
+                )
+
+            submitted = st.form_submit_button(
+                "Save paper bet",
+                use_container_width=True
+            )
+
+            if submitted:
+
+                if not event.strip() or not selection.strip():
+
+                    st.error(
+                        "Enter the event and selection."
+                    )
+
+                elif price == 0:
+
+                    st.error(
+                        "Odds cannot be zero."
+                    )
+
+                else:
+
+                    add_bet(
+                        s,
+                        event,
+                        kind,
+                        selection,
+                        price,
+                        amount
+                    )
+
+                    st.success(
+                        "Paper entry saved."
+                    )
+
+                    st.rerun()
+
+    bets = bets_df()
+
+    if bets.empty:
+
+        st.info(
+            "No entries yet. Add a paper bet above."
+        )
+
+    else:
+
+        settled = bets[
+            bets.status == "SETTLED"
+        ]
+
+        opened = bets[
+            bets.status == "OPEN"
+        ]
+
+        wins = int(
+            (settled.result == "WIN").sum()
+        )
+
+        losses = int(
+            (settled.result == "LOSS").sum()
+        )
+
+        net = (
+            settled.actual_profit.fillna(0).sum()
+            if not settled.empty
+            else 0
+        )
+
+        x, y, z, w = st.columns(4)
+
+        x.metric("Open entries", len(opened))
+        y.metric("Wins", wins)
+
+        z.metric(
+            "Win rate",
+            f"{wins/(wins+losses)*100:.1f}%"
+            if wins + losses
+            else "—"
+        )
+
+        w.metric(
+            "Paper net P/L",
+            f"${net:+.2f}"
+        )
+
+        if not opened.empty:
+
+            labels = {
+                (
+                    f'#{int(r.id)} • {r.sport} • '
+                    f'{r.event} • {r.selection}'
+                ): int(r.id)
+                for r in opened.itertuples()
+            }
+
+            chosen = st.selectbox(
+                "Choose open entry",
+                list(labels)
+            )
+
+            result = st.radio(
                 "Result",
-                ["WIN", "LOSS", "PUSH"]
+                ["WIN", "LOSS", "PUSH"],
+                horizontal=True
             )
 
-            if st.button("Settle selected paper bet"):
-                settle_bet(int(selected_id), result)
-                st.success("Paper bet settled.")
+            if st.button("Settle selected entry"):
+
+                settle(
+                    labels[chosen],
+                    result
+                )
+
+                st.success("Entry settled.")
+
                 st.rerun()
 
-        settled = bets[bets["status"] == "SETTLED"]
+        st.markdown("#### Bet history")
+
+        hist = bets.copy()
+
+        hist["created_at"] = pd.to_datetime(
+            hist.created_at,
+            errors="coerce"
+        ).dt.strftime("%b %d, %Y")
+
+        st.dataframe(
+            hist[
+                [
+                    "id",
+                    "created_at",
+                    "sport",
+                    "event",
+                    "bet_type",
+                    "selection",
+                    "odds",
+                    "stake",
+                    "status",
+                    "result",
+                    "actual_profit"
+                ]
+            ].rename(columns={
+                "id": "ID",
+                "created_at": "Date",
+                "sport": "Sport",
+                "event": "Event",
+                "bet_type": "Bet type",
+                "selection": "Selection",
+                "odds": "Odds",
+                "stake": "Paper stake",
+                "status": "Status",
+                "result": "Result",
+                "actual_profit": "Paper P/L"
+            }),
+            use_container_width=True,
+            hide_index=True
+        )
 
         if not settled.empty:
-            wins = len(settled[settled["result"] == "WIN"])
-            losses = len(settled[settled["result"] == "LOSS"])
-            total_profit = settled["actual_profit"].sum()
 
-            total = wins + losses
-            win_rate = wins / total * 100 if total else 0
+            chart = settled.sort_values("id").copy()
 
-            a, b, c = st.columns(3)
-
-            a.metric("Wins", wins)
-            b.metric("Losses", losses)
-            c.metric("Win rate", f"{win_rate:.1f}%")
-
-            st.metric(
-                "Paper net profit / loss",
-                f"${total_profit:+.2f}"
+            chart["Cumulative P/L"] = (
+                chart.actual_profit.fillna(0).cumsum()
             )
 
-            chart_data = settled.sort_values("id").copy()
-            chart_data["Cumulative P/L"] = (
-                chart_data["actual_profit"].cumsum()
-            )
-
-            fig = px.line(
-                chart_data,
+            fig = px.area(
+                chart,
                 x="id",
                 y="Cumulative P/L",
                 markers=True,
-                title="Paper Betting Performance"
+                title="Cumulative paper performance"
+            )
+
+            fig.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)",
+                font_color="#dce8f3",
+                height=310,
+                margin=dict(
+                    l=10,
+                    r=10,
+                    t=55,
+                    b=10
+                ),
+                xaxis_title="Settled entry",
+                yaxis_title="Paper P/L ($)"
             )
 
             st.plotly_chart(
@@ -797,17 +1285,13 @@ with tab5:
                 use_container_width=True
             )
 
-    else:
-        st.info("No paper bets have been recorded yet.")
 
-
-# =====================================================
-# FOOTER
-# =====================================================
+# ---------------- FOOTER ----------------
 
 st.divider()
 
 st.caption(
-    "ProfitPilot Sports AI | Research and paper tracking only | "
-    "No automatic real-money bets | No guaranteed results"
+    "PROFITPILOT SPORTS AI • RESEARCH & PAPER TRACKING ONLY "
+    "• No sportsbook connections • No automated real-money bets "
+    "• No guaranteed outcomes"
 )
